@@ -1,10 +1,10 @@
 {
-  "generatedUtc": "2026-11-12T02:59:03Z",
-  "source": "https://api.github.com/repos/Fervent-Tempo/AF-Media-Bar/contributors?per_page=100&anon=0",
+  "generatedUtc": "2026-11-30T06:59:39Z",
+  "source": "https://api.github.com/repos/af-desktop/AF-Media-Bar/contributors?per_page=100&anon=0",
   "contributors": [
     {
       "login": "Fervent-Tempo",
-      "contributions": 800,
+      "contributions": 873,
       "html_url": "https://github.com/Fervent-Tempo",
       "avatar_url": "https://avatars.githubusercontent.com/u/160240486?v=4"
     },
@@ -16,7 +16,7 @@
     },
     {
       "login": "Gorden-86",
-      "contributions": 46,
+      "contributions": 62,
       "html_url": "https://github.com/Gorden-86",
       "avatar_url": "https://avatars.githubusercontent.com/u/88560651?v=4"
     },
@@ -25,6 +25,12 @@
       "contributions": 25,
       "html_url": "https://github.com/x1a0Y4NGren",
       "avatar_url": "https://avatars.githubusercontent.com/u/200619382?v=4"
+    },
+    {
+      "login": "jiamingl610-design",
+      "contributions": 22,
+      "html_url": "https://github.com/jiamingl610-design",
+      "avatar_url": "https://avatars.githubusercontent.com/u/251748171?v=4"
     },
     {
       "login": "cXp1r",
@@ -39,16 +45,22 @@
       "avatar_url": "https://avatars.githubusercontent.com/u/219768201?v=4"
     },
     {
+      "login": "Tz-WIND",
+      "contributions": 4,
+      "html_url": "https://github.com/Tz-WIND",
+      "avatar_url": "https://avatars.githubusercontent.com/u/154044203?v=4"
+    },
+    {
+      "login": "github-actions[bot]",
+      "contributions": 4,
+      "html_url": "https://github.com/apps/github-actions",
+      "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4"
+    },
+    {
       "login": "294970144",
       "contributions": 3,
       "html_url": "https://github.com/294970144",
       "avatar_url": "https://avatars.githubusercontent.com/u/120789124?v=4"
-    },
-    {
-      "login": "github-actions[bot]",
-      "contributions": 3,
-      "html_url": "https://github.com/apps/github-actions",
-      "avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4"
     },
     {
       "login": "Lyrissonare",
@@ -79,6 +91,12 @@
       "contributions": 1,
       "html_url": "https://github.com/Wangxiaolu0716",
       "avatar_url": "https://avatars.githubusercontent.com/u/110671501?v=4"
+    },
+    {
+      "login": "leter6626",
+      "contributions": 1,
+      "html_url": "https://github.com/leter6626",
+      "avatar_url": "https://avatars.githubusercontent.com/u/181637795?v=4"
     }
   ]
 }
