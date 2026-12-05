@@ -60,6 +60,7 @@
   --word-scan-overlay: rgba(255, 255, 255, 0.75);
   --word-scan-base: rgba(255, 255, 255, 0.45);
   --word-scan-feather-width: 0.12em;
+  --word-scan-bleed: 0.2em;
   --row-height: 14px;
   --row-gap: 1px;
   --line-pitch: 15px;
@@ -446,6 +447,19 @@ html, body {
 .line.horizontal-scrolling.line-scroll-smoothing .line-text-stack {
   transition: transform 90ms linear;
   will-change: transform;
+}
+
+/* 蒙版（以及不支持蒙版时的 clip-path）都以元素边框盒为界：行盒上缘之外那一小截字面墨迹
+   会被一并剪掉，只剩下没有被裁的基色层，字顶就多出一条灰边。把擦亮期间的文字层向上撑开
+   同样的一截，再用负外边距把内容放回原位：边框盒变大，文字位置与网格行高都不动。
+   Both the mask and the clip-path fallback stop at the border box, so the sliver of glyph ink
+   that lives above the line box is cut there and only the uncut base layer remains, which reads
+   as a grey edge along the top of every highlighted glyph. Growing the text layers upward by the
+   same amount while cancelling it with a negative margin keeps the glyphs and the row in place. */
+.current-line.word-scanning .line-text,
+.next-line.promoting.word-scanning .line-text {
+  padding-top: var(--word-scan-bleed);
+  margin-top: calc(-1 * var(--word-scan-bleed));
 }
 
 .line-text-scan {
