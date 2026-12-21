@@ -60,6 +60,7 @@
   --word-scan-overlay: rgba(255, 255, 255, 0.75);
   --word-scan-base: rgba(255, 255, 255, 0.45);
   --word-scan-feather-width: 0.12em;
+  --word-scan-bleed: 0.2em;
   --row-height: 14px;
   --row-gap: 1px;
   --line-pitch: 15px;
@@ -369,12 +370,22 @@ html, body {
     transform 560ms cubic-bezier(0.22, 0.72, 0.24, 1);
 }
 
+/* 这里只裁横向：省略号靠横向裁剪成立，纵向一旦裁就会切掉字形顶部。行高固定为 1.12em，当英文字体的
+   基线偏上（例如 Segoe Script）时，中文的字面框顶部正好压在行盒上边缘，overflow: hidden 会把那一行
+   抗锯齿像素一起裁掉，笔画看起来是被平切掉的。clip 与 visible 组合合法（hidden 与 visible 会被计算成
+   auto），因此横向保留省略号、纵向让字形自然溢出。
+   Clip horizontally only: the ellipsis depends on horizontal clipping, while vertical clipping cuts the top of
+   the glyphs. The row keeps a fixed 1.12em line height, so when the Latin font moves the baseline up (Segoe
+   Script, for example) the CJK ink box touches the line box top and overflow: hidden also removes that
+   antialiased row, which reads as a flat-cut stroke. clip pairs with visible (hidden with visible would
+   compute to auto), so the ellipsis stays and vertical ink overflows as the layout already expects. */
 .line-text {
   grid-area: 1 / 1;
   display: block;
   width: 100%;
   white-space: nowrap;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
   text-overflow: ellipsis;
   line-height: inherit;
   padding-bottom: var(--line-text-padding-bottom);
@@ -390,11 +401,15 @@ html, body {
     --line-scroll-progress 90ms linear;
 }
 
+/* 同上：这一层也必须纵向放开，否则它会把 .line-text 已经让出来的顶部像素再裁一次。
+   Same as above: this layer has to release the vertical axis too, otherwise it clips the pixels that
+   .line-text just stopped clipping. */
 .line-text-viewport {
   display: block;
   width: 100%;
   min-width: 0;
-  overflow: hidden;
+  overflow-x: clip;
+  overflow-y: visible;
 }
 
 .line-text-stack {
@@ -432,6 +447,19 @@ html, body {
 .line.horizontal-scrolling.line-scroll-smoothing .line-text-stack {
   transition: transform 90ms linear;
   will-change: transform;
+}
+
+/* 蒙版（以及不支持蒙版时的 clip-path）都以元素边框盒为界：行盒上缘之外那一小截字面墨迹
+   会被一并剪掉，只剩下没有被裁的基色层，字顶就多出一条灰边。把擦亮期间的文字层向上撑开
+   同样的一截，再用负外边距把内容放回原位：边框盒变大，文字位置与网格行高都不动。
+   Both the mask and the clip-path fallback stop at the border box, so the sliver of glyph ink
+   that lives above the line box is cut there and only the uncut base layer remains, which reads
+   as a grey edge along the top of every highlighted glyph. Growing the text layers upward by the
+   same amount while cancelling it with a negative margin keeps the glyphs and the row in place. */
+.current-line.word-scanning .line-text,
+.next-line.promoting.word-scanning .line-text {
+  padding-top: var(--word-scan-bleed);
+  margin-top: calc(-1 * var(--word-scan-bleed));
 }
 
 .line-text-scan {
