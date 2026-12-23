@@ -49,4 +49,36 @@ public sealed class MediaSourceWindowActivationTests
             return Task.CompletedTask;
         });
     }
+
+    [TestMethod]
+    public void RankActivationWindowsExcludesQqAuxiliaryClassesAndPrefersTitledMainWindow()
+    {
+        var timer = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(1), "AnimationTimerClass", "", IsVisible: false, IsIconic: false, IsAppWindow: true, HasCaption: true);
+        var menu = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(2), "TXMenuWindow", "Menu", IsVisible: true, IsIconic: false, IsAppWindow: false, HasCaption: false);
+        var hiddenMain = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(3), "TXGuiFoundation", "QQ音乐", IsVisible: false, IsIconic: true, IsAppWindow: false, HasCaption: true);
+        var hiddenUntitled = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(4), "GenericHelper", "", IsVisible: false, IsIconic: false, IsAppWindow: true, HasCaption: true);
+
+        var ranked = MediaSourceActivationService.RankActivationWindows([timer, menu, hiddenUntitled, hiddenMain]);
+
+        CollectionAssert.AreEqual(new[] { new IntPtr(3) }, ranked.ToArray());
+    }
+
+    [TestMethod]
+    public void RankActivationWindowsOrdersVisibleThenTitledThenMainClass()
+    {
+        var hiddenTitled = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(10), "TXGuiFoundation", "Player", IsVisible: false, IsIconic: true, IsAppWindow: true, HasCaption: true);
+        var visibleUntitled = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(11), "Chrome_WidgetWin_1", "", IsVisible: true, IsIconic: false, IsAppWindow: true, HasCaption: false);
+        var visibleTitled = new MediaSourceActivationService.ActivationWindowCandidate(
+            new IntPtr(12), "Chrome_WidgetWin_1", "Browser", IsVisible: true, IsIconic: false, IsAppWindow: true, HasCaption: true);
+
+        var ranked = MediaSourceActivationService.RankActivationWindows([hiddenTitled, visibleUntitled, visibleTitled]);
+
+        CollectionAssert.AreEqual(new[] { new IntPtr(12), new IntPtr(11), new IntPtr(10) }, ranked.ToArray());
+    }
 }

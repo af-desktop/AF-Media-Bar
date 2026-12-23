@@ -205,15 +205,111 @@ public sealed class MediaSourceActivationService
         return WindowActivationResult.NotFound;
     }
 
+    private static readonly HashSet<string> _excludedWindowClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "AnimationTimerClass",
+        "TXMenuWindow"
+    };
+
+    internal readonly record struct ActivationWindowCandidate(
+        IntPtr Handle,
+        string ClassName,
+        string Title,
+        bool IsVisible,
+        bool IsIconic,
+        bool IsAppWindow,
+        bool HasCaption);
+
     internal static IReadOnlyList<IntPtr> FindActivationWindows(int processId)
     {
-        var windows = new List<IntPtr>();
+        var candidates = new List<ActivationWindowCandidate>();
         NativeMethods.EnumWindows((handle, _) =>
         {
-            if (IsActivationWindow(handle, processId)) windows.Add(handle);
+            if (TryReadActivationCandidate(handle, processId, out var candidate))
+                candidates.Add(candidate);
             return true;
         }, IntPtr.Zero);
-        return windows.OrderByDescending(NativeMethods.IsWindowVisible).ToArray();
+        return RankActivationWindows(candidates);
+    }
+
+    internal static IReadOnlyList<IntPtr> RankActivationWindows(IEnumerable<ActivationWindowCandidate> candidates)
+    {
+        var filtered = candidates
+            .Where(candidate => !_excludedWindowClasses.Contains(candidate.ClassName))
+            .ToArray();
+
+        if (filtered.Length == 0)
+            return [];
+
+        // 若存在带标题或已知主窗类的窗口，则不再退回隐藏的无标题辅助窗口，避免误拉起空白辅助层。
+        var hasPreferredHiddenWindow = filtered.Any(candidate =>
+            !candidate.IsVisible &&
+            (!string.IsNullOrWhiteSpace(candidate.Title) ||
+             string.Equals(candidate.ClassName, "TXGuiFoundation", StringComparison.OrdinalIgnoreCase)));
+
+        return filtered
+            .Where(candidate => candidate.IsVisible || !hasPreferredHiddenWindow ||
+                                !string.IsNullOrWhiteSpace(candidate.Title) ||
+                                string.Equals(candidate.ClassName, "TXGuiFoundation", StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(candidate => candidate.IsVisible)
+            .ThenByDescending(candidate => !string.IsNullOrWhiteSpace(candidate.Title))
+            .ThenByDescending(candidate => string.Equals(candidate.ClassName, "TXGuiFoundation", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(candidate => candidate.IsAppWindow)
+            .ThenByDescending(candidate => candidate.HasCaption)
+            .Select(candidate => candidate.Handle)
+            .ToArray();
+    }
+
+    private static bool TryReadActivationCandidate(IntPtr handle, int processId, out ActivationWindowCandidate candidate)
+    {
+        const int ToolWindow = 0x00000080;
+        const int AppWindow = 0x00040000;
+        const int Caption = 0x00C00000;
+        const uint Owner = 4;
+        candidate = default;
+        NativeMethods.GetWindowThreadProcessId(handle, out var ownerProcess);
+        if (ownerProcess != processId || NativeMethods.GetWindow(handle, Owner) != IntPtr.Zero) return false;
+
+        var className = ReadWindowClassName(handle);
+        if (_excludedWindowClasses.Contains(className)) return false;
+
+        var style = NativeMethods.GetWindowLong(handle, NativeMethods.GWL_STYLE);
+        var extendedStyle = NativeMethods.GetWindowLong(handle, NativeMethods.GWL_EXSTYLE);
+        if ((style & NativeMethods.WS_CHILD) != 0 ||
+            (extendedStyle & NativeMethods.WS_EX_NOACTIVATE) != 0 ||
+            ((extendedStyle & ToolWindow) != 0 && (extendedStyle & AppWindow) == 0)) return false;
+        if (!NativeMethods.GetWindowRect(handle, out var bounds) ||
+            bounds.Right <= bounds.Left || bounds.Bottom <= bounds.Top) return false;
+
+        var isVisible = NativeMethods.IsWindowVisible(handle);
+        if (!isVisible && (extendedStyle & AppWindow) == 0 && (style & Caption) == 0) return false;
+
+        candidate = new ActivationWindowCandidate(
+            handle,
+            className,
+            ReadWindowTitle(handle),
+            isVisible,
+            NativeMethods.IsIconic(handle),
+            (extendedStyle & AppWindow) != 0,
+            (style & Caption) != 0);
+        return true;
+    }
+
+    private static string ReadWindowClassName(IntPtr handle)
+    {
+        var buffer = new System.Text.StringBuilder(256);
+        var length = NativeMethods.GetClassName(handle, buffer, buffer.Capacity);
+        return length > 0 ? buffer.ToString(0, length) : string.Empty;
+    }
+
+    private static string ReadWindowTitle(IntPtr handle)
+    {
+        var length = NativeMethods.GetWindowTextLength(handle);
+        if (length <= 0)
+            return string.Empty;
+        var buffer = new System.Text.StringBuilder(length + 1);
+        var read = NativeMethods.GetWindowText(handle, buffer, buffer.Capacity);
+        return read > 0 ? buffer.ToString(0, read) : string.Empty;
     }
 
     private static bool IsActivationWindow(IntPtr handle, int processId)
@@ -224,6 +320,7 @@ public sealed class MediaSourceActivationService
         const uint Owner = 4;
         NativeMethods.GetWindowThreadProcessId(handle, out var ownerProcess);
         if (ownerProcess != processId || NativeMethods.GetWindow(handle, Owner) != IntPtr.Zero) return false;
+        if (_excludedWindowClasses.Contains(ReadWindowClassName(handle))) return false;
         var style = NativeMethods.GetWindowLong(handle, NativeMethods.GWL_STYLE);
         var extendedStyle = NativeMethods.GetWindowLong(handle, NativeMethods.GWL_EXSTYLE);
         if ((style & NativeMethods.WS_CHILD) != 0 ||
