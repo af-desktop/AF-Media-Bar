@@ -8,15 +8,17 @@ namespace AFMediaBar.Classes.Services.Media.Smtc;
 public sealed class MediaSessionCatalog : IDisposable
 {
     private readonly SmtcSessionHost _host;
+    private readonly IDisposable? _ownedBackend;
     private int _isDisposed;
 
-    public MediaSessionCatalog()
-        : this(new WindowsSmtcBackend())
+    public MediaSessionCatalog(AppLogService? log = null)
+        : this(new OutOfProcessSmtcBackend(log))
     {
     }
 
     internal MediaSessionCatalog(ISmtcBackend backend)
     {
+        _ownedBackend = backend as IDisposable;
         _host = new SmtcSessionHost(backend);
         _host.StateChanged += OnHostStateChanged;
     }
@@ -82,6 +84,7 @@ public sealed class MediaSessionCatalog : IDisposable
             return;
         _host.StateChanged -= OnHostStateChanged;
         _host.Dispose();
+        _ownedBackend?.Dispose();
         StateChanged = null;
     }
 

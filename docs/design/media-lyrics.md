@@ -6,7 +6,7 @@
 
 ## 来源与身份
 
-- SMTC 目录由 `SmtcSessionHost` 独占：宿主持有 manager/session 和全部 COM 调用，消费者只读不可变状态和普通读取结果，不持有 WinRT 对象。重建与退出由宿主串行释放；状态事件在宿主线程发布，订阅者只做调度，不得同步回调宿主。
+- SMTC 目录由 `SmtcSessionHost` 独占：父进程侧宿主持有串行闸门和不可变状态，生产后端通过 `OutOfProcessSmtcBackend` 将 WinRT/COM 调用隔离到 `--smtc-worker` 子进程，以规避系统 `Windows.Media.MediaControl.dll` 无锁竞态崩溃拖垮主进程。子进程异常退出时按退避和滑动窗口熔断静默重建并触发重新同步；消费者只读不可变状态和普通读取结果，不持有 WinRT 对象。状态事件在宿主线程发布，订阅者只做调度，不得同步回调宿主。
 - 宿主只有一个操作闸门：系统 SMTC RPC 卡住时，读取、控制和重建都会排队。这是为避免 COM 并发崩溃而接受的边界；冷启动与 LoL 全屏是实机验收重点。
 - `MediaSourceRegistry` 统一来源身份、别名、过滤和仲裁。`SourceId` 与 `SelectionKey` 在注册来源间唯一，既有值保持兼容；`Matches` 同时识别规范 ID 和别名，别名互不重叠。
 - 来源允许策略必须在选择、自动跟随、菜单、快照、媒体命令和提供器补充前统一执行；过滤用大小写不敏感的规范身份，不持久化临时会话标识。

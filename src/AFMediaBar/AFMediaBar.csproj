@@ -30,6 +30,7 @@
     -->
     <AssemblyName>AFMediaBar</AssemblyName>
     <RootNamespace>AFMediaBar</RootNamespace>
+    <StartupObject>AFMediaBar.Program</StartupObject>
     <AssemblyTitle>AF Media Bar</AssemblyTitle>
     <Product>AF Media Bar</Product>
     <Description>Media control and minor beautification software for Windows 10/11 desktops.</Description>
