@@ -6,6 +6,25 @@ All notable changes to AF Media Bar are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.1] - 2026-12-23
+
+Final stability release for the 1.8 series: isolate WinRT SMTC into a dedicated worker process, fix KuGou, QQ Music, NetEase, and lyrics rendering issues, and improve audio device migration, startup status detection, and tray hover wheel input.
+
+### Changed
+
+- Isolate the production SMTC backend into an out-of-process `--smtc-worker` child process bound to the parent via a Windows Job Object, with automatic silent recovery using backoff and a sliding-window circuit breaker.
+- Upgrade `Lyricify.Lyrics.Helper` to `0.2.1`, update the open-source license catalog, and add offline release highlights for `1.8.0`.
+
+### Fixed
+
+- Register the KuGou `20.1.71.28046` build profile and add an on-demand read-only single-module (`kugou.dll`) x64 signature timeline fallback for unregistered builds (such as `20.1.75.28047`) with dual-vtable verification, SMTC track matching, anti-tear identity re-read, and fail-closed ambiguity rejection.
+- Remove the duplicate `Decode()` call on `QQMusicLyricsProvider`'s legacy `GetLyric` fallback, and filter auxiliary QQ Music window classes so window activation prefers the titled main window.
+- Follow NetEase process identity so the reader stops rebuilding every poll while idle.
+- Clip the lyrics text container horizontally only and cover glyph ink with the sheen mask to prevent top glyph clipping.
+- Migrate audio endpoint blacklists, ordering, and aliases in place when Windows or driver updates change endpoint GUIDs under a unique same-name match, cleaning up stale duplicates.
+- Recognize Windows `StartupApproved` `0x00` and `0x01` state bytes so Task Manager startup disablement stays in sync.
+- Capture live physical cursor coordinates and physical button state for tray wheel events, and arm a hover-scoped low-level wheel fallback with symmetric 1:1 cross-source deduplication only while hovering over the tray icon.
+
 ## [1.8.0] - 2026-11-30
 
 Add Nons Player queue integration, redesign spectrum styles and cover-based accent colors, add per-source lyric proxies and unified device battery, move SMTC onto a serialized host, and prepare update endpoints for the `AF-Desktop` repository rename.
