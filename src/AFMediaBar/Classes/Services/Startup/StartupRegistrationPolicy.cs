@@ -14,8 +14,8 @@ public static class StartupRegistrationPolicy
             return null;
         return bytes[0] switch
         {
-            0x02 or 0x06 => true,
-            0x03 or 0x07 => false,
+            0x00 or 0x02 or 0x06 => true,
+            0x01 or 0x03 or 0x07 => false,
             _ => null
         };
     }
