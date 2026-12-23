@@ -45,6 +45,8 @@ public sealed class KuGou : IDisposable
     private nint _metadataWindow;
     private bool _disposed;
 
+    internal bool IsVerifiedBuild => _supportsIndependentRead;
+
     private KuGou(Process process, ProcessMemory memory, nint positionModuleBase, nint durationModuleBase,
         nint quartzBase, int quartzSize, bool supportsIndependentRead, KuGouMemoryLayout layout)
     {

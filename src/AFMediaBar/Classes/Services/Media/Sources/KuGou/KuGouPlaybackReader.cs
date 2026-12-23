@@ -20,29 +20,87 @@ internal interface IKuGouPlaybackReader : IDisposable
 internal sealed class KuGouPlaybackReader : IKuGouPlaybackReader
 {
     private static readonly KuGouSourcePolicy _sourcePolicy = new();
+    private readonly KuGouModuleTimelineReader _moduleTimelineReader = new();
     private KuGou? _player;
+    private bool _disposed;
+
     public KuGouPlaybackInfo? Read(MediaSnapshot session)
     {
+        if (_disposed)
+            return null;
+
+        var isMatchingSmtc = session.IsConnected && _sourcePolicy.Matches(session.SourceId);
         try
         {
-            _player ??= KuGou.Attach();
-            if (_player?.TryReadPlayback(out var info) == true) return info;
-            // 独立读取暂不可用时保留原有的 SMTC 时间轴增强能力。
-            if (_player is not null && session.IsConnected && _sourcePolicy.Matches(session.SourceId) &&
-                _player.TryReadTimeline(out var position, out var duration) && duration > 0 && duration <= 86_400 && position <= duration + 2)
-                return new(session.Title, session.Artist, position, duration, session.IsPlaying, true);
+            if (_player is null && !_moduleTimelineReader.HasActiveTarget)
+                _player = KuGou.Attach();
+
+            // 已登记构建完全沿用既有独立读取与 SMTC 时间轴增强行为。
+            if (_player is { IsVerifiedBuild: true })
+            {
+                if (_player.TryReadPlayback(out var info))
+                    return info;
+                if (isMatchingSmtc &&
+                    _player.TryReadTimeline(out var position, out var duration) &&
+                    duration > 0 && duration <= 86_400 && position <= duration + 2)
+                {
+                    return new(session.Title, session.Artist, position, duration, session.IsPlaying, true);
+                }
+
+                ResetPlayer();
+                return null;
+            }
+
+            // KuGouBuildProfiles 未命中时，优先使用单个 kugou.dll 的 x64 特征码时间轴作为 SMTC 兜底。
+            if (isMatchingSmtc)
+            {
+                if (_moduleTimelineReader.Read(session.Title, session.Artist) is { } sample)
+                {
+                    ResetPlayer();
+                    return new(
+                        session.Title,
+                        session.Artist,
+                        sample.Position.TotalSeconds,
+                        sample.Duration.TotalSeconds,
+                        session.IsPlaying,
+                        true);
+                }
+
+                if (_player is not null &&
+                    _player.TryReadTimeline(out var position, out var duration) &&
+                    duration > 0 && duration <= 86_400 && position <= duration + 2)
+                {
+                    return new(session.Title, session.Artist, position, duration, session.IsPlaying, true);
+                }
+            }
+            else
+            {
+                _moduleTimelineReader.Reset();
+            }
         }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
         {
             // 进程退出或窗口重建时重新附加，不保留上一首歌曲。
+            _moduleTimelineReader.Reset();
         }
-        Dispose();
+
+        ResetPlayer();
         return null;
     }
-    public void Dispose()
+
+    private void ResetPlayer()
     {
         _player?.Dispose();
         _player = null;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+            return;
+        _disposed = true;
+        ResetPlayer();
+        _moduleTimelineReader.Dispose();
     }
 }
 
