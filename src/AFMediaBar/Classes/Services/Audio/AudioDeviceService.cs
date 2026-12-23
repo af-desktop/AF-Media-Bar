@@ -19,17 +19,20 @@ public interface IAudioDeviceCatalog
 public sealed class AudioDeviceService : IAudioDeviceCatalog, IDisposable
 {
     private readonly AudioPlatformService _platform;
+    private readonly AppLogService? _log;
     private AudioDeviceSettings _settings;
     private readonly Dictionary<AudioDeviceDirection, List<string>> _observedOrder = [];
+    private readonly Dictionary<AudioDeviceDirection, (int PlatformVersion, int PolicyVersion)> _lastReconciled = [];
     private volatile bool _disposed;
     private int _policyVersion;
     public int PolicyVersion => Volatile.Read(ref _policyVersion);
     public int Version => _platform.Version;
     public event EventHandler? Changed { add => _platform.Changed += value; remove => _platform.Changed -= value; }
 
-    public AudioDeviceService(AudioPlatformService platform)
+    public AudioDeviceService(AudioPlatformService platform, AppLogService? log = null)
     {
         _platform = platform;
+        _log = log;
         _settings = SettingsManager.Current.AudioDevices;
         SettingsManager.SettingsChanged += OnSettingsChanged;
     }
@@ -54,20 +57,31 @@ public sealed class AudioDeviceService : IAudioDeviceCatalog, IDisposable
         using var enumerator = new MMDeviceEnumerator();
         var flow = direction == AudioDeviceDirection.Output ? DataFlow.Render : DataFlow.Capture;
         var defaultId = GetDefaultId(enumerator, flow, Role.Console);
+        var platformVersion = _platform.Version;
+        var policyVersion = PolicyVersion;
+        var effectiveSettings = Volatile.Read(ref _settings);
+        var needsReconcile = ShouldReconcile(direction, effectiveSettings, platformVersion, policyVersion);
+        IReadOnlyList<AudioDeviceSnapshot>? allOsDevices = null;
+        if (needsReconcile && !includeHidden)
+            allOsDevices = ReadAllSnapshots(enumerator, flow);
+
         using var devices = enumerator.EnumerateAudioEndPoints(flow, includeHidden ? DeviceState.All : DeviceState.Active);
-        var options = new List<AudioDeviceOption>();
+        var allSnapshots = needsReconcile && includeHidden ? new List<AudioDeviceSnapshot>(devices.Count) : null;
+        var allSnapshotsComplete = allSnapshots is not null;
+        var rawOptions = new List<AudioDeviceOption>(devices.Count);
         for (var index = 0; index < devices.Count; index++)
         {
             try
             {
                 using var device = devices[index];
                 var id = device.ID;
-                if (!includeHidden && !IsAllowed(direction, id)) continue;
-                var suffix = direction == AudioDeviceDirection.Output ? "e6327cad-dcec-4949-ae8a-991e976a79d2" : "2eef81be-33fa-4800-9670-1cd474972c3f";
                 var name = device.FriendlyName;
+                var displayName = string.IsNullOrWhiteSpace(name) ? id : name;
+                allSnapshots?.Add(new AudioDeviceSnapshot(id, displayName));
+                var suffix = direction == AudioDeviceDirection.Output ? "e6327cad-dcec-4949-ae8a-991e976a79d2" : "2eef81be-33fa-4800-9670-1cd474972c3f";
                 var containerId = SettingsManager.Current.Experiments.BluetoothBattery ? ReadContainerId(device) : null;
-                options.Add(new AudioDeviceOption(@"\\?\SWD#MMDEVAPI#" + id + "#{" + suffix + "}",
-                    id, string.IsNullOrWhiteSpace(name) ? id : name, string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase))
+                rawOptions.Add(new AudioDeviceOption(@"\\?\SWD#MMDEVAPI#" + id + "#{" + suffix + "}",
+                    id, displayName, string.Equals(id, defaultId, StringComparison.OrdinalIgnoreCase))
                 { Direction = direction, IsActive = device.State == DeviceState.Active,
                     ContainerId = containerId,
                     Availability = device.State switch
@@ -78,24 +92,77 @@ public sealed class AudioDeviceService : IAudioDeviceCatalog, IDisposable
                         _ => AudioDeviceAvailability.Unavailable
                     } });
             }
-            catch (COMException) { }
+            catch (COMException)
+            {
+                // 单条枚举失败时无法确认旧 GUID 是否真的被系统移除，跳过本轮自动迁移以免误迁。
+                allSnapshotsComplete = false;
+            }
         }
+        if (allSnapshots is not null)
+            allOsDevices = allSnapshotsComplete ? allSnapshots : null;
+
+        var migrated = false;
+        if (allOsDevices is not null)
+        {
+            var reconciled = AudioDeviceMigrationPolicy.Reconcile(effectiveSettings, direction, allOsDevices);
+            if (reconciled.Changed)
+            {
+                effectiveSettings = reconciled.Settings;
+                migrated = true;
+            }
+            MarkReconciled(direction, platformVersion, policyVersion);
+        }
+
+        var options = includeHidden
+            ? rawOptions
+            : rawOptions.Where(option => effectiveSettings.IsAllowed(direction, option.PolicyId)).ToList();
+
         if (!_observedOrder.TryGetValue(direction, out var observed)) _observedOrder[direction] = observed = [];
         foreach (var option in options.OrderBy(device => device.SystemName, StringComparer.CurrentCultureIgnoreCase))
             if (!observed.Contains(option.PolicyId, StringComparer.OrdinalIgnoreCase)) observed.Add(option.PolicyId);
-        var preferences = Volatile.Read(ref _settings).Preferences.Where(entry => entry.Direction == direction).ToArray();
-        if (options.Any(device => !preferences.Any(entry => entry.EndpointId.Equals(device.PolicyId, StringComparison.OrdinalIgnoreCase))))
+        var preferences = effectiveSettings.Preferences.Where(entry => entry.Direction == direction).ToArray();
+        var hasNewPreference = options.Any(device => !preferences.Any(entry => entry.EndpointId.Equals(device.PolicyId, StringComparison.OrdinalIgnoreCase)));
+        if (migrated || hasNewPreference)
         {
-            var discovered = options.OrderBy(device => observed.IndexOf(device.PolicyId)).ToArray();
+            var discovered = hasNewPreference
+                ? options.OrderBy(device => observed.IndexOf(device.PolicyId)).ToArray()
+                : [];
+            var osSnapshotForUi = migrated ? allOsDevices : null;
             Application.Current?.Dispatcher.BeginInvoke(() =>
             {
                 if (_disposed) return;
-                var settings = SettingsManager.Current.AudioDevices;
-                var entries = settings.Preferences.ToList();
-                foreach (var device in discovered)
-                    if (!entries.Any(entry => entry.Direction == direction && entry.EndpointId.Equals(device.PolicyId, StringComparison.OrdinalIgnoreCase)))
-                        entries.Add(new(direction, device.PolicyId, device.SystemName));
-                if (entries.Count != settings.Preferences.Count) SettingsManager.Current.AudioDevices = settings with { Preferences = entries.ToArray() };
+                var current = SettingsManager.Current.AudioDevices;
+                var updated = current;
+                var changed = false;
+
+                if (osSnapshotForUi is not null)
+                {
+                    var uiMigration = AudioDeviceMigrationPolicy.Reconcile(updated, direction, osSnapshotForUi);
+                    if (uiMigration.Changed)
+                    {
+                        updated = uiMigration.Settings;
+                        changed = true;
+                        _log?.Info("Audio", $"已按同名唯一规则迁移并清理失效的 {direction} 音频设备记录。");
+                    }
+                }
+
+                if (discovered.Length > 0)
+                {
+                    var entries = updated.Preferences.ToList();
+                    foreach (var device in discovered)
+                    {
+                        if (!entries.Any(entry => entry.Direction == direction && entry.EndpointId.Equals(device.PolicyId, StringComparison.OrdinalIgnoreCase)))
+                            entries.Add(new(direction, device.PolicyId, device.SystemName));
+                    }
+                    if (entries.Count != updated.Preferences.Count)
+                    {
+                        updated = updated with { Preferences = entries.ToArray() };
+                        changed = true;
+                    }
+                }
+
+                if (changed)
+                    SettingsManager.Current.AudioDevices = updated;
             });
         }
         return options.Select(device =>
@@ -105,6 +172,49 @@ public sealed class AudioDeviceService : IAudioDeviceCatalog, IDisposable
         }).OrderBy(device => { var index = Array.FindIndex(preferences, entry => entry.EndpointId.Equals(device.PolicyId, StringComparison.OrdinalIgnoreCase)); return index < 0 ? preferences.Length + observed.IndexOf(device.PolicyId) : index; })
             .ThenBy(device => device.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ThenBy(device => device.PolicyId, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    private bool ShouldReconcile(AudioDeviceDirection direction, AudioDeviceSettings settings, int platformVersion, int policyVersion)
+    {
+        var hasHistory = (direction == AudioDeviceDirection.Output ? settings.OutputBlacklist.Count : settings.InputBlacklist.Count) > 0
+            || settings.Preferences.Any(entry => entry.Direction == direction);
+        if (!hasHistory)
+            return false;
+
+        lock (_lastReconciled)
+        {
+            return !_lastReconciled.TryGetValue(direction, out var last)
+                || last.PlatformVersion != platformVersion
+                || last.PolicyVersion != policyVersion;
+        }
+    }
+
+    private void MarkReconciled(AudioDeviceDirection direction, int platformVersion, int policyVersion)
+    {
+        lock (_lastReconciled)
+            _lastReconciled[direction] = (platformVersion, policyVersion);
+    }
+
+    private static IReadOnlyList<AudioDeviceSnapshot>? ReadAllSnapshots(MMDeviceEnumerator enumerator, DataFlow flow)
+    {
+        using var allDevices = enumerator.EnumerateAudioEndPoints(flow, DeviceState.All);
+        var snapshots = new List<AudioDeviceSnapshot>(allDevices.Count);
+        for (var index = 0; index < allDevices.Count; index++)
+        {
+            try
+            {
+                using var device = allDevices[index];
+                var id = device.ID;
+                var name = device.FriendlyName;
+                snapshots.Add(new AudioDeviceSnapshot(id, string.IsNullOrWhiteSpace(name) ? id : name));
+            }
+            catch (COMException)
+            {
+                // 任意端点读取失败时返回 null，避免把暂时不可读的旧端点误判为已被系统移除。
+                return null;
+            }
+        }
+        return snapshots;
     }
 
     private static Guid? ReadContainerId(MMDevice device)
