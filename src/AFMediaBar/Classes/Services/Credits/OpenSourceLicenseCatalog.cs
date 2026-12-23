@@ -24,7 +24,7 @@ public static class OpenSourceLicenseCatalog
     [
         new("CommunityToolkit.Mvvm", "8.4.0", "MIT", "https://github.com/CommunityToolkit/dotnet"),
         new("F23.StringSimilarity", "7.0.1", "MIT", "https://github.com/feature23/StringSimilarity.NET"),
-        new("Lyricify.Lyrics.Helper", "0.2.0", "Apache-2.0", "https://github.com/WXRIW/Lyricify-Lyrics-Helper"),
+        new("Lyricify.Lyrics.Helper", "0.2.1", "Apache-2.0", "https://github.com/WXRIW/Lyricify-Lyrics-Helper"),
         new("MicaWPF", "7.1.0", "MIT", "https://github.com/Simnico99/MicaWPF"),
         new("Microsoft.Extensions.Hosting", "10.0.1", "MIT", "https://github.com/dotnet/runtime"),
         new("Microsoft.Web.WebView2", "1.0.4191.47", "BSD-3-Clause", "https://aka.ms/webview"),

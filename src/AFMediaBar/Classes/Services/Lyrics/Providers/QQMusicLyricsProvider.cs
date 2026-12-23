@@ -127,7 +127,8 @@ public sealed class QQMusicLyricsProvider : ILyricsProvider
 
         try
         {
-            var legacy = (await _api.GetLyric(match.Mid))?.Decode();
+            // Lyricify.Lyrics.Helper 的 Api.GetLyric 内部已执行一次 Base64 解码，不可重复调用 Decode()。
+            var legacy = await _api.GetLyric(match.Mid);
             if (legacy is not { Code: 0 }) return (null, null, false);
             return (legacy.Lyric, legacy.Trans, string.IsNullOrWhiteSpace(legacy.Lyric));
         }
