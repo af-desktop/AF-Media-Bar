@@ -1,9 +1,10 @@
-// 独占后台 HWND、Raw Input 鼠标/Shift 注册及缓冲；停止和注销不依赖 UI Dispatcher。
+// 独占后台 HWND、Raw Input 鼠标注册及悬停态局部低级滚轮兜底；停止和注销不依赖 UI Dispatcher。
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Interop;
 using AFMediaBar.Classes.Interop;
+using AFMediaBar.Classes.Models;
 
 namespace AFMediaBar.Classes.Services;
 
@@ -13,9 +14,13 @@ internal sealed class RawMouseInputSource : IDisposable
 {
     private const uint SynchronizeMessage = NativeMethods.WM_APP + 71;
     private const uint HeartbeatMessage = NativeMethods.WM_APP + 72;
+    private const uint ArmHoverHookMessage = NativeMethods.WM_APP + 73;
+    private const uint DisarmHoverHookMessage = NativeMethods.WM_APP + 74;
     private readonly Action<RawMousePacket> _mouse;
     private readonly Action<IntPtr> _removed;
     private readonly Action<Exception> _failure;
+    private readonly Action<RawMousePacket>? _hoverWheel;
+    private readonly NativeMethods.LowLevelMouseProc _hoverHookProc;
     private readonly object _gate = new();
     private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource _stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -23,6 +28,11 @@ internal sealed class RawMouseInputSource : IDisposable
     private Thread? _thread;
     private uint _threadId;
     private IntPtr _window;
+    private IntPtr _hoverHook;
+    private TrayIconBounds _pendingHoverBounds;
+    private TrayIconBounds _activeHoverBounds;
+    private bool _hoverHookDesired;
+    private int _disarmPosted;
     private volatile bool _disposed;
     private volatile bool _registered;
     private IntPtr _buffer;
@@ -32,9 +42,23 @@ internal sealed class RawMouseInputSource : IDisposable
     private Exception? _shutdownFailure;
 
     internal RawMouseInputSource(Action<RawMousePacket> mouse, Action<IntPtr> removed, Action<Exception> failure)
-    { _mouse = mouse; _removed = removed; _failure = failure; }
+        : this(mouse, removed, failure, null) { }
+
+    internal RawMouseInputSource(
+        Action<RawMousePacket> mouse,
+        Action<IntPtr> removed,
+        Action<Exception> failure,
+        Action<RawMousePacket>? hoverWheel)
+    {
+        _mouse = mouse;
+        _removed = removed;
+        _failure = failure;
+        _hoverWheel = hoverWheel;
+        _hoverHookProc = HoverHookCallback;
+    }
 
     internal bool Registered => _registered && !_disposed;
+    internal bool IsHoverHookActive => Volatile.Read(ref _hoverHook) != IntPtr.Zero;
     internal Task Completion => _stopped.Task;
     internal Exception? ShutdownFailure => Volatile.Read(ref _shutdownFailure);
 
@@ -49,6 +73,28 @@ internal sealed class RawMouseInputSource : IDisposable
             _thread.Start();
         }
         return _ready.Task;
+    }
+
+    internal void ArmTrayHoverHook(TrayIconBounds bounds)
+    {
+        if (_hoverWheel is null) return;
+        lock (_gate)
+        {
+            if (!Registered || _threadId == 0) return;
+            _pendingHoverBounds = bounds;
+            _hoverHookDesired = true;
+            _ = NativeMethods.PostThreadMessage(_threadId, ArmHoverHookMessage, UIntPtr.Zero, IntPtr.Zero);
+        }
+    }
+
+    internal void DisarmTrayHoverHook()
+    {
+        lock (_gate)
+        {
+            _hoverHookDesired = false;
+            if (_threadId != 0)
+                _ = NativeMethods.PostThreadMessage(_threadId, DisarmHoverHookMessage, UIntPtr.Zero, IntPtr.Zero);
+        }
     }
 
     internal Task<bool> SynchronizeAsync()
@@ -88,12 +134,15 @@ internal sealed class RawMouseInputSource : IDisposable
                 {
                     if (message.Message == SynchronizeMessage) { DrainBeforeClick(); continue; }
                     if (message.Message == HeartbeatMessage) { CompleteHeartbeat(); continue; }
+                    if (message.Message == ArmHoverHookMessage) { ApplyHoverHookState(); continue; }
+                    if (message.Message == DisarmHoverHookMessage) { DisarmHoverHookOnThread(force: false); continue; }
                     NativeMethods.TranslateMessage(ref message);
                     NativeMethods.DispatchMessage(ref message);
                 }
             }
             finally
             {
+                DisarmHoverHookOnThread(force: true);
                 try { Unregister(); }
                 catch (Exception exception) { _shutdownFailure = exception; throw; }
                 finally { window.RemoveHook(WindowMessage); }
@@ -111,10 +160,104 @@ internal sealed class RawMouseInputSource : IDisposable
             _threadId = 0;
             if (_buffer != IntPtr.Zero) Marshal.FreeHGlobal(_buffer);
             _buffer = IntPtr.Zero;
-            lock (_gate) { _synchronizing?.TrySetResult(false); _synchronizing = null; }
+            lock (_gate)
+            {
+                _hoverHookDesired = false;
+                _synchronizing?.TrySetResult(false);
+                _synchronizing = null;
+            }
             _ready.TrySetResult();
             _stopped.TrySetResult();
         }
+    }
+
+    private void ApplyHoverHookState()
+    {
+        bool desired;
+        TrayIconBounds bounds;
+        lock (_gate)
+        {
+            desired = _hoverHookDesired && !_disposed;
+            bounds = _pendingHoverBounds;
+        }
+        if (!desired)
+        {
+            DisarmHoverHookOnThread(force: true);
+            return;
+        }
+
+        _activeHoverBounds = bounds;
+        Interlocked.Exchange(ref _disarmPosted, 0);
+        if (Volatile.Read(ref _hoverHook) != IntPtr.Zero)
+            return;
+
+        // 仅在指针悬停托盘图标期间于专用输入线程按需安装，用于承接 UIPI 阻断 RIDEV_INPUTSINK 或触控板滚轮。
+        var hook = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, _hoverHookProc, NativeMethods.GetModuleHandle(null), 0);
+        if (hook != IntPtr.Zero)
+            Volatile.Write(ref _hoverHook, hook);
+    }
+
+    private void DisarmHoverHookOnThread(bool force)
+    {
+        Interlocked.Exchange(ref _disarmPosted, 0);
+        if (!force)
+        {
+            bool stillDesired;
+            TrayIconBounds bounds;
+            lock (_gate)
+            {
+                stillDesired = _hoverHookDesired && !_disposed;
+                bounds = _pendingHoverBounds;
+            }
+            if (stillDesired && NativeMethods.GetCursorPos(out var cursor) && bounds.Contains(cursor.X, cursor.Y))
+            {
+                _activeHoverBounds = bounds;
+                return;
+            }
+            lock (_gate) { _hoverHookDesired = false; }
+        }
+
+        var hook = Interlocked.Exchange(ref _hoverHook, IntPtr.Zero);
+        if (hook != IntPtr.Zero)
+            _ = NativeMethods.UnhookWindowsHookEx(hook);
+    }
+
+    private IntPtr HoverHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    {
+        if (nCode >= 0 && !_disposed)
+        {
+            try
+            {
+                var message = unchecked((int)wParam.ToInt64());
+                if (message == NativeMethods.WM_MOUSEWHEEL)
+                {
+                    var data = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                    var delta = unchecked((short)(data.MouseData >> 16));
+                    if (delta != 0 && _activeHoverBounds.Contains(data.Point.X, data.Point.Y))
+                    {
+                        var time = data.Time != 0 ? data.Time : unchecked((uint)Environment.TickCount);
+                        _hoverWheel?.Invoke(new RawMousePacket(IntPtr.Zero, 0x0400, delta, time, data.Point.X, data.Point.Y));
+                    }
+                }
+                else if (message == NativeMethods.WM_MOUSEMOVE)
+                {
+                    var x = Marshal.ReadInt32(lParam, 0);
+                    var y = Marshal.ReadInt32(lParam, 4);
+                    if (!_activeHoverBounds.Contains(x, y) &&
+                        Interlocked.CompareExchange(ref _disarmPosted, 1, 0) == 0 &&
+                        _threadId != 0)
+                    {
+                        _ = NativeMethods.PostThreadMessage(_threadId, DisarmHoverHookMessage, UIntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+            }
+            catch
+            {
+                // 钩子回调绝不抛出异常，也不吞掉系统输入。
+            }
+        }
+
+        return NativeMethods.CallNextHookEx(IntPtr.Zero, nCode, wParam, lParam);
     }
 
     private IntPtr WindowMessage(IntPtr window, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
@@ -145,9 +288,23 @@ internal sealed class RawMouseInputSource : IDisposable
             var buttons = unchecked((ushort)Marshal.ReadInt16(_buffer, offset + 4));
             if (buttons != 0)
             {
-                var position = NativeMethods.GetMessagePos();
+                // WM_INPUT 并非鼠标窗口消息，优先取实时物理指针坐标以与 Shell_NotifyIconGetRect 保持一致。
+                int x;
+                int y;
+                if (NativeMethods.GetCursorPos(out var cursor))
+                {
+                    x = cursor.X;
+                    y = cursor.Y;
+                }
+                else
+                {
+                    var position = NativeMethods.GetMessagePos();
+                    x = unchecked((short)position);
+                    y = unchecked((short)(position >> 16));
+                }
+
                 _mouse(new(header.Device, buttons, Marshal.ReadInt16(_buffer, offset + 6),
-                    unchecked((uint)NativeMethods.GetMessageTime()), unchecked((short)position), unchecked((short)(position >> 16))));
+                    unchecked((uint)NativeMethods.GetMessageTime()), x, y));
             }
         }
         Maximum(ref _packetMaximum, Stopwatch.GetTimestamp() - began);

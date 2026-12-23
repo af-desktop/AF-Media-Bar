@@ -1,9 +1,10 @@
-// 应用拥有 Raw Input 接收与点击确认；UI 只表达输入意图，不进入系统低级 Hook 链。
+// 应用拥有 Raw Input 接收、悬停态托盘滚轮兜底与点击确认；UI 只表达输入意图，不在全局常驻低级 Hook。
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Threading;
 using AFMediaBar.Classes.Interop;
+using AFMediaBar.Classes.Models;
 using Microsoft.Extensions.Hosting;
 
 namespace AFMediaBar.Classes.Services;
@@ -15,7 +16,7 @@ public sealed record NativeMouseButtonEventArgs(int ScreenX, int ScreenY);
 /// <summary>按下时的屏幕坐标与 HWND 所属链快照；链在 Raw Input 线程采集，UI 只读。</summary>
 internal sealed record NativeMousePressEventArgs(int ScreenX, int ScreenY, IReadOnlyList<nint> WindowChain, long CapturedAt);
 
-/// <summary>独立 Raw Input 线程观察鼠标和 Shift，异步确认组合滚轮后的松键点击。</summary>
+/// <summary>独立 Raw Input 线程观察鼠标和 Shift，悬停托盘时按需启用局部滚轮兜底，并异步确认组合滚轮后的松键点击。</summary>
 public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
 {
     // 左/右/中/侧键按下的 RAWMOUSE 标志，与旧钩子的 WM_*BUTTONDOWN 集合一致。
@@ -25,15 +26,21 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
     private readonly PowerStateMonitor? _power;
     private readonly Dispatcher _dispatcher;
     private readonly RawMouseInputSource _source;
+    private readonly Func<int, bool> _isKeyDown;
+    private readonly Func<TrayIconBounds?> _getTrayBounds;
+    private readonly Func<(int X, int Y)?> _getCursorPos;
     private readonly RepeatedFailureReporter _failures = new();
     private readonly object _gate = new();
     private readonly MousePressTracker _rawLeft = new();
     private readonly MousePressTracker _rawRight = new();
     private readonly MousePressTracker _localLeft = new();
     private readonly MousePressTracker _localRight = new();
+    private readonly TrayWheelDeduplicator _wheelDeduplicator = new();
     private readonly Dictionary<IntPtr, int> _devices = [];
     private readonly Queue<Notification> _wheels = new();
     private readonly Queue<Notification> _buttons = new();
+    private DispatcherTimer? _trayHoverTimer;
+    private bool _trayHoverSubscribed;
     private bool _posted;
     private bool _leftDown;
     private bool _rightDown;
@@ -47,32 +54,49 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
     public NativeMouseInputMonitor(ShellTrayIconService trayIcon, AppLogService? log = null, PowerStateMonitor? power = null)
         : this(trayIcon, Application.Current.Dispatcher, log, power) { }
 
-    internal NativeMouseInputMonitor(ShellTrayIconService trayIcon, Dispatcher dispatcher, AppLogService? log = null, PowerStateMonitor? power = null)
+    internal NativeMouseInputMonitor(
+        ShellTrayIconService trayIcon,
+        Dispatcher dispatcher,
+        AppLogService? log = null,
+        PowerStateMonitor? power = null,
+        Func<int, bool>? isKeyDown = null,
+        Func<TrayIconBounds?>? getTrayBounds = null,
+        Func<(int X, int Y)?>? getCursorPos = null)
     {
         _trayIcon = trayIcon; _log = log; _power = power;
         _dispatcher = dispatcher;
-        _source = new(OnRawMouse, OnDeviceRemoved, ReportFailure);
+        _isKeyDown = isKeyDown ?? KeyDown;
+        _getTrayBounds = getTrayBounds ?? ReadTrayBounds;
+        _getCursorPos = getCursorPos ?? ReadCursorPos;
+        _source = new(OnRawMouse, OnDeviceRemoved, ReportFailure, OnHoverWheel);
     }
 
     public event EventHandler<TrayWheelEventArgs>? WheelChanged;
     public event EventHandler<NativeMouseButtonEventArgs>? LeftButtonPressed;
     public event EventHandler<NativeMouseButtonEventArgs>? LeftButtonReleased;
     internal event EventHandler<NativeMousePressEventArgs>? ButtonPressed;
-    public bool IsLeftButtonDown => KeyDown(1);
-    public bool IsRightButtonDown => KeyDown(2);
-    public bool IsShiftDown => KeyDown(NativeMethods.VK_SHIFT);
+    public bool IsLeftButtonDown => _isKeyDown(1);
+    public bool IsRightButtonDown => _isKeyDown(2);
+    public bool IsShiftDown => _isKeyDown(NativeMethods.VK_SHIFT);
     internal bool IsRawInputRegistered => _source.Registered;
+    internal bool IsTrayHoverHookActive => _source.IsHoverHookActive;
     private static bool KeyDown(int key) => (NativeMethods.GetAsyncKeyState(key) & 0x8000) != 0;
+
+    private TrayIconBounds? ReadTrayBounds() =>
+        _trayIcon is not null && _trayIcon.TryGetBounds(out var bounds) ? bounds : null;
+
+    private static (int X, int Y)? ReadCursorPos() =>
+        NativeMethods.GetCursorPos(out var point) ? (point.X, point.Y) : null;
 
     public bool TryGetPointerPosition(out Point position)
     {
-        if (NativeMethods.GetCursorPos(out var point)) { position = new(point.X, point.Y); return true; }
+        if (_getCursorPos() is { } point) { position = new(point.X, point.Y); return true; }
         position = default;
         return false;
     }
 
-    public bool IsPointerOverTray() => _trayIcon.TryGetBounds(out var bounds) &&
-        NativeMethods.GetCursorPos(out var point) && bounds.Contains(point.X, point.Y);
+    public bool IsPointerOverTray() => _getTrayBounds() is { } bounds &&
+        _getCursorPos() is { } point && bounds.Contains(point.X, point.Y);
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
@@ -83,6 +107,13 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
             _inputManager = InputManager.Current;
             _inputManager.PreProcessInput += OnLocalInput;
             if (_power is not null) _power.StateChanged += OnPowerChanged;
+            if (_trayIcon is not null && !_trayHoverSubscribed)
+            {
+                _trayIcon.PointerMovedOverIcon += OnTrayIconHoverSignal;
+                _trayIcon.TooltipOpening += OnTrayIconHoverSignal;
+                _trayHoverSubscribed = true;
+            }
+            _trayHoverTimer ??= CreateTrayHoverTimer();
         }, DispatcherPriority.Send, cancellationToken);
         try
         {
@@ -98,7 +129,7 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
                     _rawLeft.SetDown(_leftDown, now); _rawRight.SetDown(_rightDown, now);
                 }
             }
-            if (_source.Registered) _log?.Info("Input", "Raw Input 监听已启动（仅鼠标），未安装低级鼠标 Hook。");
+            if (_source.Registered) _log?.Info("Input", "Raw Input 监听已启动（仅鼠标），托盘悬停滚轮按需启用局部兜底。");
         }
         catch (OperationCanceledException) { _source.Dispose(); throw; }
         catch (Exception exception)
@@ -199,13 +230,57 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
             if ((packet.Buttons & 0x400) != 0)
             {
                 _rawLeft.Wheel(packet.Time); _rawRight.Wheel(packet.Time);
-                wheel = new(packet.Wheel, IsShiftDown, left, right);
+                if (_wheelDeduplicator.Accept(TrayWheelSource.RawInput, packet.Wheel, packet.Time))
+                {
+                    // 托盘滚轮修饰键读取实时物理按键状态，避免跨 UIPI 丢失松键包后 _devices 位图卡死。
+                    wheel = new(packet.Wheel, IsShiftDown, IsLeftButtonDown, IsRightButtonDown);
+                }
             }
         }
         if (pressed) Enqueue(new(1, packet.X, packet.Y, packet.Time, generation, null));
         if (released) Enqueue(new(2, packet.X, packet.Y, packet.Time, generation, null));
         if (wheel is not null) Enqueue(new(3, packet.X, packet.Y, packet.Time, generation, wheel));
         if (press) PublishButtonPress(packet.X, packet.Y);
+    }
+
+    internal void OnHoverWheel(RawMousePacket packet)
+    {
+        if (_disposed) return;
+        TrayWheelEventArgs? wheel = null;
+        int generation;
+        lock (_gate)
+        {
+            if (_disposed || unchecked((int)(packet.Time - _minimumInputTime)) < 0) return;
+            generation = _generation;
+            if (_wheelDeduplicator.Accept(TrayWheelSource.HoverHook, packet.Wheel, packet.Time))
+                wheel = new(packet.Wheel, IsShiftDown, IsLeftButtonDown, IsRightButtonDown);
+        }
+        if (wheel is not null) Enqueue(new(3, packet.X, packet.Y, packet.Time, generation, wheel));
+    }
+
+    private DispatcherTimer CreateTrayHoverTimer()
+    {
+        var timer = new DispatcherTimer(TimeSpan.FromMilliseconds(200), DispatcherPriority.Background, (_, _) => SyncTrayHoverCapture(), _dispatcher);
+        timer.Stop();
+        return timer;
+    }
+
+    private void OnTrayIconHoverSignal(object? sender, EventArgs args) => SyncTrayHoverCapture();
+
+    private void SyncTrayHoverCapture()
+    {
+        if (_disposed)
+            return;
+        if (_getTrayBounds() is { } bounds && _getCursorPos() is { } point && bounds.Contains(point.X, point.Y))
+        {
+            _source.ArmTrayHoverHook(bounds);
+            if (_trayHoverTimer is { IsEnabled: false })
+                _trayHoverTimer.Start();
+            return;
+        }
+
+        _trayHoverTimer?.Stop();
+        _source.DisarmTrayHoverHook();
     }
 
     private void OnDeviceRemoved(IntPtr device)
@@ -259,9 +334,16 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
         foreach (var wheel in wheels)
         {
             if (_disposed) return;
-            if (wheel.Generation == _generation && unchecked(now - wheel.Time) <= 250 && _trayIcon.TryGetBounds(out var bounds) && bounds.Contains(wheel.X, wheel.Y) &&
-                NativeMethods.GetCursorPos(out var current) && bounds.Contains(current.X, current.Y))
+            var age = unchecked((int)(now - wheel.Time));
+            if (wheel.Generation == _generation &&
+                age is >= -50 and <= 250 &&
+                _getTrayBounds() is { } bounds &&
+                bounds.Contains(wheel.X, wheel.Y) &&
+                _getCursorPos() is { } current &&
+                bounds.Contains(current.X, current.Y))
+            {
                 WheelChanged?.Invoke(this, wheel.Wheel!);
+            }
         }
     }
 
@@ -300,11 +382,14 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
             Interlocked.Increment(ref _generation);
             _minimumInputTime = unchecked((uint)Environment.TickCount);
             _devices.Clear(); _rawLeft.Clear(); _rawRight.Clear(); _localLeft.Clear(); _localRight.Clear();
+            _wheelDeduplicator.Clear();
             _initialMouseButtons = buttons;
             _leftDown = (_initialMouseButtons & 1) != 0; _rightDown = (_initialMouseButtons & 2) != 0;
             _rawLeft.SetDown(_leftDown, _minimumInputTime); _rawRight.SetDown(_rightDown, _minimumInputTime);
             _wheels.Clear(); _buttons.Clear();
         }
+        _trayHoverTimer?.Stop();
+        _source.DisarmTrayHoverHook();
     }
 
     private void ReportFailure(Exception exception)
@@ -331,6 +416,13 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
 
     private void DetachLocalInput()
     {
+        _trayHoverTimer?.Stop();
+        if (_trayIcon is not null && _trayHoverSubscribed)
+        {
+            _trayIcon.PointerMovedOverIcon -= OnTrayIconHoverSignal;
+            _trayIcon.TooltipOpening -= OnTrayIconHoverSignal;
+            _trayHoverSubscribed = false;
+        }
         if (_inputManager is null) return;
         _inputManager.PreProcessInput -= OnLocalInput;
         _inputManager = null;
@@ -343,7 +435,7 @@ public sealed class NativeMouseInputMonitor : IHostedService, IDisposable
             if (_disposed) return;
             _disposed = true;
             Interlocked.Increment(ref _generation);
-            _buttons.Clear(); _wheels.Clear();
+            _buttons.Clear(); _wheels.Clear(); _wheelDeduplicator.Clear();
         }
         _source.Dispose();
         if (_power is not null) _power.StateChanged -= OnPowerChanged;
