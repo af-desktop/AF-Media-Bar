@@ -735,7 +735,7 @@ public partial class TaskbarWindow : Window, IBarRuntimeHost
         // must not replay placement while its text clip and widget offsets are moving.
         if (!positionImmediately && MediaControl.IsRestConnectionTransitionActive)
             return;
-        if (_isClosing || _isEnvironmentSuspended || _isDragging || IsTaskbarPresentationSuspended ||
+        if (_isClosing || _isEnvironmentSuspended || IsBackgroundPruned || _isDragging || IsTaskbarPresentationSuspended ||
             _hostActions.IsEnvironmentRecovering)
         {
             // Explorer 正在恢复时不更新旧宿主位置。
@@ -813,7 +813,7 @@ public partial class TaskbarWindow : Window, IBarRuntimeHost
     private void CalculateAndSetPosition(IntPtr taskbarHandle, IntPtr taskbarWindowHandle)
     {
         // Prevent overlapping updates - if a previous update is still running, skip this tick.
-        if (_isClosing || _isEnvironmentSuspended || _positionUpdateInProgress || IsTaskbarPresentationSuspended ||
+        if (_isClosing || _isEnvironmentSuspended || IsBackgroundPruned || _positionUpdateInProgress || IsTaskbarPresentationSuspended ||
             taskbarHandle != _lastTaskbarHandle || taskbarWindowHandle != _windowHandle)
             return;
 

@@ -1,6 +1,4 @@
-using System.Runtime.InteropServices;
 using System.Diagnostics;
-using System.Windows.Automation;
 using AFMediaBar.Classes.Abstractions;
 using AFMediaBar.Classes.Interop;
 using AFMediaBar.Classes.Models.Layout;
@@ -35,19 +33,30 @@ public sealed class TaskbarOccupiedAreaProbe : ITaskbarOccupiedAreaProbe, IDispo
 
     private readonly object _workerGate = new();
     private readonly List<ProbeRequest> _pending = [];
-    private readonly Func<ProbeRequest, IReadOnlyList<TaskbarPrimaryRange>?> _scan;
+    private readonly Func<ProbeRequest, NativeUiAutomationSession?, IReadOnlyList<TaskbarPrimaryRange>?> _scan;
+    private readonly bool _useNativeUiAutomation;
     private Thread? _worker;
     private bool _disposed;
 
     /// <summary>创建由 DI 容器持有并释放的单线程探测器。 / Creates a worker owned and disposed by DI.</summary>
-    public TaskbarOccupiedAreaProbe() : this(request => ProbeSafePrimaryRanges(
-        request.TaskbarHandle, request.TaskbarRect, request.Orientation, request.DpiScale, request.EdgePaddingPixels))
+    public TaskbarOccupiedAreaProbe() : this(
+        (request, uiaSession) => ProbeSafePrimaryRanges(
+            uiaSession!, request.TaskbarHandle, request.TaskbarRect, request.Orientation, request.DpiScale, request.EdgePaddingPixels),
+        useNativeUiAutomation: true)
     {
     }
 
     internal TaskbarOccupiedAreaProbe(Func<ProbeRequest, IReadOnlyList<TaskbarPrimaryRange>?> scan)
+        : this((request, _) => scan(request), useNativeUiAutomation: false)
+    {
+    }
+
+    private TaskbarOccupiedAreaProbe(
+        Func<ProbeRequest, NativeUiAutomationSession?, IReadOnlyList<TaskbarPrimaryRange>?> scan,
+        bool useNativeUiAutomation)
     {
         _scan = scan;
+        _useNativeUiAutomation = useNativeUiAutomation;
     }
 
     /// <inheritdoc />
@@ -110,6 +119,7 @@ public sealed class TaskbarOccupiedAreaProbe : ITaskbarOccupiedAreaProbe, IDispo
 
     private void Run()
     {
+        using var uiaSession = _useNativeUiAutomation ? new NativeUiAutomationSession() : null;
         while (true)
         {
             ProbeRequest request;
@@ -126,7 +136,7 @@ public sealed class TaskbarOccupiedAreaProbe : ITaskbarOccupiedAreaProbe, IDispo
             IReadOnlyList<TaskbarPrimaryRange>? ranges = null;
             try
             {
-                ranges = _scan(request);
+                ranges = _scan(request, uiaSession);
             }
             catch (Exception)
             {
@@ -171,6 +181,7 @@ public sealed class TaskbarOccupiedAreaProbe : ITaskbarOccupiedAreaProbe, IDispo
         Action<IReadOnlyList<TaskbarPrimaryRange>> Succeeded, Action Failed);
 
     private static IReadOnlyList<TaskbarPrimaryRange>? ProbeSafePrimaryRanges(
+        NativeUiAutomationSession uiaSession,
         IntPtr taskbarHandle,
         RECT taskbarRect,
         LayoutOrientation orientation,
@@ -184,7 +195,7 @@ public sealed class TaskbarOccupiedAreaProbe : ITaskbarOccupiedAreaProbe, IDispo
             return [];
 
         var occupied = new List<TaskbarPrimaryRange>();
-        if (!TryCollectAutomationRanges(taskbarHandle, taskbarRect, orientation, primaryLength, occupied))
+        if (!TryCollectAutomationRanges(uiaSession, taskbarHandle, taskbarRect, orientation, primaryLength, occupied))
             return null;
         var hasAutomationRanges = occupied.Count > 0;
 
@@ -454,78 +465,47 @@ public sealed class TaskbarOccupiedAreaProbe : ITaskbarOccupiedAreaProbe, IDispo
     }
 
     private static bool TryCollectAutomationRanges(
+        NativeUiAutomationSession uiaSession,
         IntPtr taskbarHandle,
         RECT taskbarRect,
         LayoutOrientation orientation,
         int primaryLength,
         List<TaskbarPrimaryRange> occupied)
     {
-        try
-        {
-            var root = AutomationElement.FromHandle(taskbarHandle);
-            var interactiveControlCondition = new OrCondition(
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.SplitButton),
-                // 菜单项仅用于识别暂时替代任务栏的 UIA 树，不计入占用区。
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.MenuItem),
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
-            var cacheRequest = new CacheRequest
-            {
-                TreeScope = TreeScope.Element,
-                TreeFilter = Automation.ControlViewCondition
-            };
-            cacheRequest.Add(AutomationElement.IsOffscreenProperty);
-            cacheRequest.Add(AutomationElement.BoundingRectangleProperty);
-            cacheRequest.Add(AutomationElement.ControlTypeProperty);
-            cacheRequest.Add(AutomationElement.NameProperty);
-            cacheRequest.Add(AutomationElement.NativeWindowHandleProperty);
+        // 目标 HWND 属于本进程时无需跨套间发 WM_GETOBJECT，直接跳过以避免同进程 UIA 节点累积。
+        // Skip UIA when the target HWND belongs to this process to avoid in-process cross-apartment WM_GETOBJECT calls.
+        _ = GetWindowThreadProcessId(taskbarHandle, out var targetProcessId);
+        if (targetProcessId == Environment.ProcessId)
+            return true;
 
-            AutomationElementCollection elements;
-            using (cacheRequest.Activate())
-            {
-                // 媒体栏是任务栏子窗口，UIA 也会枚举到它的按钮。
-                // 排除本进程，避免媒体栏避让自身后反复移动或隐藏。
-                var externalControlCondition = new AndCondition(interactiveControlCondition,
-                    new NotCondition(new PropertyCondition(AutomationElement.ProcessIdProperty, Environment.ProcessId)));
-                elements = root.FindAll(TreeScope.Descendants, externalControlCondition);
-            }
+        var elements = new List<NativeUiAutomationSession.CachedElement>(32);
+        if (!uiaSession.TryQueryExternalTaskbarControls(taskbarHandle, elements))
+            return true;
 
-            foreach (AutomationElement element in elements)
-            {
-                try
-                {
-                    if (element.Cached.IsOffscreen)
-                        continue;
+        foreach (var element in elements)
+        {
+            if (element.IsOffscreen)
+                continue;
 
-                    // 新版任务栏菜单打开时 FromHandle 可能只返回菜单子树；此时回退会丢掉小组件占用区。
-                    // 丢弃整次快照，让宿主保留已有安全位置，关闭菜单后再恢复正常探测。
-                    if (element.Cached.ControlType == ControlType.MenuItem)
-                        return false;
+            // 新版任务栏菜单打开时 FromHandle 可能只返回菜单子树；此时回退会丢掉小组件占用区。
+            // 丢弃整次快照，让宿主保留已有安全位置，关闭菜单后再恢复正常探测。
+            if (element.ControlTypeId == NativeUiAutomationSession.MenuItemControlTypeId)
+                return false;
 
-                    AddAutomationRange(
-                        element.Cached.BoundingRectangle,
-                        taskbarRect,
-                        orientation,
-                        primaryLength,
-                        occupied);
-                }
-                catch (ElementNotAvailableException)
-                {
-                }
-                catch (InvalidOperationException)
-                {
-                }
-            }
+            var bounds = new System.Windows.Rect(
+                element.Bounds.Left,
+                element.Bounds.Top,
+                Math.Max(0, element.Bounds.Right - element.Bounds.Left),
+                Math.Max(0, element.Bounds.Bottom - element.Bounds.Top));
+
+            AddAutomationRange(
+                bounds,
+                taskbarRect,
+                orientation,
+                primaryLength,
+                occupied);
         }
-        catch (ElementNotAvailableException)
-        {
-        }
-        catch (COMException)
-        {
-        }
-        catch (InvalidOperationException)
-        {
-        }
+
         return true;
     }
 

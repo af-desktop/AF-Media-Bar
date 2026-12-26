@@ -53,4 +53,53 @@ public sealed class TaskbarProbeSelfExclusionTests
             finally { window.Close(); }
         });
     }
+
+    [TestMethod]
+    public async Task RepeatedRealTaskbarProbesKeepPrivateMemoryBounded()
+    {
+        if (await NativeTestProcess.RunIfNeededAsync(typeof(TaskbarProbeSelfExclusionTests).FullName + "." +
+            nameof(RepeatedRealTaskbarProbesKeepPrivateMemoryBounded))) return;
+
+        var taskbarHandle = FindWindow("Shell_TrayWnd", null);
+        RECT rect = default;
+        if (taskbarHandle == IntPtr.Zero || !GetWindowRect(taskbarHandle, out rect))
+            Assert.Inconclusive("Shell_TrayWnd is unavailable in this environment.");
+
+        using var probe = new TaskbarOccupiedAreaProbe();
+        async Task<IReadOnlyList<TaskbarPrimaryRange>> ProbeOnceAsync()
+        {
+            var tcs = new TaskCompletionSource<IReadOnlyList<TaskbarPrimaryRange>>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            probe.Start(taskbarHandle, rect, LayoutOrientation.Horizontal, 1, 0,
+                ranges => tcs.TrySetResult(ranges),
+                () => tcs.TrySetResult([]));
+            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        // Warmup so COM/UIA DLLs and one-time caches settle before measuring.
+        IReadOnlyList<TaskbarPrimaryRange> lastRanges = [];
+        for (var i = 0; i < 20; i++)
+            lastRanges = await ProbeOnceAsync();
+
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        process.Refresh();
+        var baselinePrivateBytes = process.PrivateMemorySize64;
+        var baselineHandles = process.HandleCount;
+
+        for (var i = 0; i < 200; i++)
+            lastRanges = await ProbeOnceAsync();
+
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        process.Refresh();
+        var deltaPrivateMb = (process.PrivateMemorySize64 - baselinePrivateBytes) / 1048576.0;
+        var deltaHandles = process.HandleCount - baselineHandles;
+
+        Console.WriteLine($"200 real taskbar probes: baseline={baselinePrivateBytes / 1048576.0:F2} MB, delta={deltaPrivateMb:+0.00;-0.00} MB, handlesDelta={deltaHandles:+0;-0}, freeRanges={lastRanges.Count}");
+        Assert.IsTrue(lastRanges.Count > 0, "Expected at least one safe range on Shell_TrayWnd.");
+        Assert.IsTrue(deltaPrivateMb < 8.0,
+            $"200 taskbar UIA probes grew PrivateMemorySize64 by {deltaPrivateMb:F2} MB (handles delta={deltaHandles}).");
+    }
 }
